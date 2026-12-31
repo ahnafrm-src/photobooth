@@ -1,5 +1,6 @@
 import { FRAME_THEMES } from '../data/frames';
 import { STICKERS } from '../data/stickers';
+import { applyCssFilterToImageData, supportsCanvasFilter } from './canvasFilter';
 import {
   FILTERS,
   FilterId,
@@ -101,7 +102,7 @@ function drawCoverImage(
   ctx.roundRect(dx, dy, dw, dh, radius);
   ctx.clip();
 
-  if (cssFilter !== 'none') {
+  if (cssFilter !== 'none' && supportsCanvasFilter) {
     ctx.filter = cssFilter;
   }
 
@@ -120,7 +121,24 @@ function drawCoverImage(
     sy = (img.height - sh) / 2;
   }
 
-  ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+  if (cssFilter !== 'none' && !supportsCanvasFilter) {
+    // Older Safari/iOS: apply the filter per-pixel on an offscreen canvas first
+    const offscreen = document.createElement('canvas');
+    offscreen.width = Math.max(1, Math.round(dw));
+    offscreen.height = Math.max(1, Math.round(dh));
+    const offCtx = offscreen.getContext('2d');
+    if (offCtx) {
+      offCtx.drawImage(img, sx, sy, sw, sh, 0, 0, offscreen.width, offscreen.height);
+      const imageData = offCtx.getImageData(0, 0, offscreen.width, offscreen.height);
+      applyCssFilterToImageData(imageData, cssFilter);
+      offCtx.putImageData(imageData, 0, 0);
+      ctx.drawImage(offscreen, dx, dy, dw, dh);
+    } else {
+      ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+    }
+  } else {
+    ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+  }
   ctx.restore();
 }
 

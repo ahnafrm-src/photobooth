@@ -5,6 +5,7 @@ import {
   FlipHorizontal2,
   RotateCcw,
   Sparkles,
+  SwitchCamera,
   Upload,
   CheckCircle2,
   Trash2,
@@ -27,6 +28,7 @@ import {
   TrackerStatus,
 } from '../utils/faceLandmarker';
 import { renderVideoWithAr } from '../utils/arRenderer';
+import { supportsCanvasFilter } from '../utils/canvasFilter';
 import { playBeep, playShutter } from '../utils/sound';
 import { FaceLandmarker } from '@mediapipe/tasks-vision';
 
@@ -70,6 +72,14 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
   const [cameraReady, setCameraReady] = useState(false);
   const [trackerStatus, setTrackerStatus] = useState<TrackerStatus>('loading');
   const [mirrored, setMirrored] = useState(settings.mirrorDefault);
+  const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
+  const [activeCameraId, setActiveCameraId] = useState<string>(settings.cameraId || '');
+  const [reactiveEmoji, setReactiveEmoji] = useState(true);
+
+  const isTouchDevice = useMemo(
+    () => typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches === true,
+    []
+  );
 
   const [activeCategory, setActiveCategory] = useState<AccessoryCategory>('glasses');
   const [accessories, setAccessories] = useState<AccessorySelection>({
@@ -91,13 +101,23 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     return { width: 880, height: 660 };
   }, [layoutId]);
 
-  // Keep latest render params in ref for animation loop
-  const renderStateRef = useRef({ mirrored, filterId, accessories });
-  useEffect(() => {
-    renderStateRef.current = { mirrored, filterId, accessories };
-  }, [mirrored, filterId, accessories]);
+  const activeCssFilter = useMemo(
+    () => FILTERS.find((f) => f.id === filterId)?.cssFilter ?? 'none',
+    [filterId]
+  );
 
-  // Initialize webcam
+  // Keep latest render params in ref for animation loop
+  const renderStateRef = useRef({ mirrored, filterId, accessories, reactiveEmoji });
+  useEffect(() => {
+    renderStateRef.current = { mirrored, filterId, accessories, reactiveEmoji };
+  }, [mirrored, filterId, accessories, reactiveEmoji]);
+
+  // Keep selected camera from settings in sync if operator changes it
+  useEffect(() => {
+    setActiveCameraId(settings.cameraId || '');
+  }, [settings.cameraId]);
+
+  // Initialize webcam (with stale saved-camera fallback + mobile-friendly resolution)
   useEffect(() => {
     let activeStream: MediaStream | null = null;
     let cancelled = false;
@@ -107,31 +127,62 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       setCameraReady(false);
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
-          throw new Error('Browser tidak mendukung akses webcam.');
+          throw new Error('Browser tidak mendukung akses kamera.');
         }
-        const constraints: MediaStreamConstraints = {
-          video: settings.cameraId
-            ? { deviceId: { exact: settings.cameraId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-            : { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
-          audio: false,
+        const idealWidth = isTouchDevice ? 960 : 1280;
+        const idealHeight = isTouchDevice ? 540 : 720;
+        const sizeConstraints: MediaTrackConstraints = {
+          width: { ideal: idealWidth },
+          height: { ideal: idealHeight },
         };
-        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+
+        let stream: MediaStream | null = null;
+        if (activeCameraId) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { ...sizeConstraints, deviceId: { exact: activeCameraId } },
+              audio: false,
+            });
+          } catch {
+            // Saved deviceId is stale/unavailable on this device — fall back to facingMode below
+            stream = null;
+          }
+        }
+        if (!stream) {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { ...sizeConstraints, facingMode: { ideal: facingMode } },
+            audio: false,
+          });
+        }
         if (cancelled) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
         activeStream = stream;
         if (videoRef.current) {
+          lastVideoTimeRef.current = -1;
+          posesRef.current = [];
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
           setCameraReady(true);
         }
       } catch (err) {
         if (!cancelled) {
-          const msg =
-            err instanceof Error
-              ? err.message
-              : 'Gagal mengakses webcam. Pastikan izin kamera diizinkan.';
+          let msg = 'Gagal mengakses kamera. Pastikan izin kamera diizinkan.';
+          if (err instanceof DOMException) {
+            if (err.name === 'NotAllowedError' || err.name === 'SecurityError') {
+              msg =
+                'Izin kamera ditolak. Izinkan akses kamera di pengaturan browser, lalu muat ulang halaman.';
+            } else if (err.name === 'NotFoundError' || err.name === 'OverconstrainedError') {
+              msg = 'Kamera tidak ditemukan di perangkat ini.';
+            } else if (err.name === 'NotReadableError') {
+              msg = 'Kamera sedang digunakan aplikasi lain. Tutup aplikasi tersebut lalu coba lagi.';
+            } else if (err.message) {
+              msg = err.message;
+            }
+          } else if (err instanceof Error && err.message) {
+            msg = err.message;
+          }
           setCameraError(msg);
         }
       }
@@ -142,7 +193,7 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       cancelled = true;
       activeStream?.getTracks().forEach((t) => t.stop());
     };
-  }, [settings.cameraId]);
+  }, [activeCameraId, facingMode, isTouchDevice]);
 
   // Initialize FaceLandmarker
   useEffect(() => {
@@ -162,16 +213,26 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
     };
   }, []);
 
-  // Live AR Render Loop
+  // Live AR Render Loop (throttled detection, paused while tab is hidden)
   useEffect(() => {
     let rafId = 0;
-    const loop = () => {
+    let lastDetectAt = 0;
+    const detectIntervalMs = isTouchDevice ? 50 : 33;
+    const loop = (now: number) => {
+      rafId = requestAnimationFrame(loop);
+      if (document.hidden) return;
+
       const video = videoRef.current;
       const canvas = canvasRef.current;
       if (video && canvas && video.readyState >= 2) {
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          if (landmarkerRef.current && video.currentTime !== lastVideoTimeRef.current) {
+          if (
+            landmarkerRef.current &&
+            video.currentTime !== lastVideoTimeRef.current &&
+            now - lastDetectAt >= detectIntervalMs
+          ) {
+            lastDetectAt = now;
             lastVideoTimeRef.current = video.currentTime;
             try {
               posesRef.current = detectFacePoses(
@@ -190,11 +251,10 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
           });
         }
       }
-      rafId = requestAnimationFrame(loop);
     };
     rafId = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(rafId);
-  }, []);
+  }, [isTouchDevice]);
 
   const snapCurrentFrame = useCallback((): string | null => {
     const canvas = canvasRef.current;
@@ -261,6 +321,14 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
       setIsCapturing(false);
     }
   }, [cameraReady, isCapturing, layout.shotCount, photos, retakeIndex, runCountdownAndSnap]);
+
+  const handleSwitchCamera = useCallback(() => {
+    if (isCapturing) return;
+    const nextFacing = facingMode === 'user' ? 'environment' : 'user';
+    setActiveCameraId('');
+    setFacingMode(nextFacing);
+    setMirrored(nextFacing === 'user' ? settings.mirrorDefault : false);
+  }, [facingMode, isCapturing, settings.mirrorDefault]);
 
   // Spacebar shortcut to start capture
   useEffect(() => {
@@ -364,13 +432,33 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
         {/* LEFT: Live Viewfinder + Thumbnails */}
         <div className="flex flex-col items-center lg:col-span-7">
           <div className="relative w-full overflow-hidden rounded-3xl border-4 border-pink-200 bg-slate-900 shadow-xl">
-            {/* Hidden raw video element */}
-            <video ref={videoRef} playsInline muted className="hidden" />
+            {/* Hidden raw video element (kept rendered offscreen for iOS Safari frame drawing) */}
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              aria-hidden="true"
+              style={{
+                position: 'fixed',
+                left: -9999,
+                top: 0,
+                width: 1,
+                height: 1,
+                opacity: 0,
+                pointerEvents: 'none',
+              }}
+            />
 
             <canvas
               ref={canvasRef}
               width={canvasDims.width}
               height={canvasDims.height}
+              style={
+                !supportsCanvasFilter && activeCssFilter !== 'none'
+                  ? { filter: activeCssFilter }
+                  : undefined
+              }
               className={`block w-full bg-slate-900 object-cover ${
                 layoutId === 'polaroid-1' ? 'aspect-square max-h-[540px]' : 'aspect-[4/3]'
               }`}
@@ -380,11 +468,11 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             {cameraError && (
               <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-900/90 p-6 text-center text-white">
                 <Camera className="mb-3 h-12 w-12 text-pink-400" />
-                <p className="font-display text-xl font-bold">Webcam Belum Terhubung</p>
+                <p className="font-display text-xl font-bold">Kamera Belum Terhubung</p>
                 <p className="mt-1 max-w-md text-xs text-slate-300">{cameraError}</p>
                 <label className="mt-4 inline-flex cursor-pointer items-center gap-2 rounded-full bg-pink-500 px-5 py-2.5 text-xs font-extrabold text-white hover:bg-pink-600">
                   <Upload className="h-4 w-4" />
-                  <span>Upload Foto dari Komputer</span>
+                  <span>Upload Foto dari Perangkat</span>
                   <input
                     type="file"
                     accept="image/*"
@@ -420,8 +508,21 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
               <div className="animate-flash pointer-events-none absolute inset-0 bg-white" />
             )}
 
-            {/* Quick Mirror & Upload Buttons */}
+            {/* Quick Switch Camera, Mirror & Upload Buttons */}
             <div className="absolute right-3 bottom-3 flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSwitchCamera}
+                disabled={isCapturing}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-slate-950/60 px-3 py-1.5 text-xs font-bold text-white backdrop-blur-md transition hover:bg-slate-950/80 disabled:cursor-not-allowed disabled:opacity-50"
+                title="Ganti Kamera Depan/Belakang"
+                aria-label="Ganti kamera depan atau belakang"
+              >
+                <SwitchCamera className="h-3.5 w-3.5" />
+                <span className="sm:hidden">Ganti</span>
+                <span className="hidden sm:inline">Ganti Kamera</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setMirrored((m) => !m)}
@@ -534,7 +635,17 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
             </div>
           </div>
           <p className="mt-1.5 self-start text-[11px] text-[#7A6888]">
-            Tips: Bisa tekan tombol <strong>Spasi</strong> untuk memotret, atau klik thumbnail foto untuk mengulang slot tertentu.
+            {isTouchDevice ? (
+              <>
+                Tips: Ketuk tombol jepret untuk memotret, atau ketuk thumbnail foto untuk mengulang
+                slot tertentu.
+              </>
+            ) : (
+              <>
+                Tips: Bisa tekan tombol <strong>Spasi</strong> untuk memotret, atau klik thumbnail
+                foto untuk mengulang slot tertentu.
+              </>
+            )}
           </p>
         </div>
 
@@ -560,6 +671,42 @@ export const CaptureStudio: React.FC<CaptureStudioProps> = ({
                 </button>
               )}
             </div>
+
+            {/* Reactive Emoji Toggle */}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={reactiveEmoji}
+              onClick={() => setReactiveEmoji((v) => !v)}
+              className={`mb-3 flex w-full cursor-pointer items-center justify-between rounded-2xl border px-3 py-2 text-left transition ${
+                reactiveEmoji
+                  ? 'border-pink-200 bg-pink-50/70'
+                  : 'border-slate-200 bg-slate-50/60 hover:border-pink-200'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <span className="text-lg" aria-hidden="true">
+                  😊
+                </span>
+                <span>
+                  <span className="block text-xs font-bold text-[#2D2235]">Emoji Reaktif</span>
+                  <span className="block text-[10px] text-[#7A6888]">
+                    Ikut senyum, mulut buka &amp; kedip
+                  </span>
+                </span>
+              </span>
+              <span
+                className={`relative h-5 w-9 shrink-0 rounded-full transition ${
+                  reactiveEmoji ? 'bg-pink-500' : 'bg-slate-300'
+                }`}
+              >
+                <span
+                  className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${
+                    reactiveEmoji ? 'left-[18px]' : 'left-0.5'
+                  }`}
+                />
+              </span>
+            </button>
 
             {/* Category Tabs */}
             <div className="mb-3 grid grid-cols-4 gap-1.5 rounded-2xl bg-pink-50 p-1">

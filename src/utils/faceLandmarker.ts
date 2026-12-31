@@ -1,5 +1,12 @@
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
 
+export interface FaceExpressions {
+  jawOpen: number;
+  smile: number;
+  eyeBlinkLeft: number;
+  eyeBlinkRight: number;
+}
+
 export interface FacePose {
   eyeCenterX: number; // normalized 0..1 of raw video
   eyeCenterY: number;
@@ -11,6 +18,7 @@ export interface FacePose {
   topHeadY: number;
   cheeksX: number;
   cheeksY: number;
+  expressions: FaceExpressions;
 }
 
 export type TrackerStatus = 'idle' | 'loading' | 'ready' | 'unavailable';
@@ -18,17 +26,28 @@ export type TrackerStatus = 'idle' | 'loading' | 'ready' | 'unavailable';
 let landmarkerInstance: FaceLandmarker | null = null;
 let loadPromise: Promise<FaceLandmarker | null> | null = null;
 
+function localAssetUrl(relativePath: string): string {
+  return new URL(`./mediapipe/${relativePath}`, document.baseURI).href;
+}
+
 export async function initFaceLandmarker(): Promise<FaceLandmarker | null> {
   if (landmarkerInstance) return landmarkerInstance;
   if (loadPromise) return loadPromise;
 
   loadPromise = (async () => {
     try {
-      const vision = await FilesetResolver.forVisionTasks(
-        'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm'
-      );
-      const modelUrl =
-        'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+      // Self-hosted assets (public/mediapipe) — no external CDN dependency.
+      const vision = await FilesetResolver.forVisionTasks(localAssetUrl('wasm'));
+      const modelUrl = localAssetUrl('face_landmarker.task');
+
+      const commonOptions = {
+        runningMode: 'VIDEO' as const,
+        numFaces: 2,
+        minFaceDetectionConfidence: 0.45,
+        minFacePresenceConfidence: 0.45,
+        minTrackingConfidence: 0.45,
+        outputFaceBlendshapes: true,
+      };
 
       try {
         landmarkerInstance = await FaceLandmarker.createFromOptions(vision, {
@@ -36,27 +55,22 @@ export async function initFaceLandmarker(): Promise<FaceLandmarker | null> {
             modelAssetPath: modelUrl,
             delegate: 'GPU',
           },
-          runningMode: 'VIDEO',
-          numFaces: 4,
-          minFaceDetectionConfidence: 0.45,
-          minFacePresenceConfidence: 0.45,
-          minTrackingConfidence: 0.45,
+          ...commonOptions,
         });
       } catch {
-        // Fallback to CPU delegate if WebGL/GPU delegate fails on school PCs
+        // Fallback to CPU delegate if WebGL/GPU delegate fails on some devices
         landmarkerInstance = await FaceLandmarker.createFromOptions(vision, {
           baseOptions: {
             modelAssetPath: modelUrl,
             delegate: 'CPU',
           },
-          runningMode: 'VIDEO',
-          numFaces: 4,
+          ...commonOptions,
         });
       }
 
       return landmarkerInstance;
     } catch (err) {
-      console.warn('FaceLandmarker unavailable (offline or blocked):', err);
+      console.warn('FaceLandmarker unavailable:', err);
       return null;
     }
   })();
@@ -82,6 +96,7 @@ export function detectFacePoses(
   if (!result.faceLandmarks || result.faceLandmarks.length === 0) return [];
 
   const aspect = video.videoHeight / video.videoWidth;
+  const blendshapes = result.faceBlendshapes ?? [];
 
   return result.faceLandmarks.map((lm, idx) => {
     const leftEyeX = (lm[33].x + lm[133].x) / 2;
@@ -104,6 +119,19 @@ export function detectFacePoses(
     const upX = Math.sin(rollAngle);
     const upY = -Math.cos(rollAngle) / aspect;
 
+    // Facial expression scores from the 52 MediaPipe blendshapes
+    const categoryScores = new Map<string, number>();
+    for (const category of blendshapes[idx]?.categories ?? []) {
+      if (category.categoryName) categoryScores.set(category.categoryName, category.score);
+    }
+    const score = (name: string) => categoryScores.get(name) ?? 0;
+    const expressions: FaceExpressions = {
+      jawOpen: score('jawOpen'),
+      smile: (score('mouthSmileLeft') + score('mouthSmileRight')) / 2,
+      eyeBlinkLeft: score('eyeBlinkLeft'),
+      eyeBlinkRight: score('eyeBlinkRight'),
+    };
+
     const raw: FacePose = {
       eyeCenterX,
       eyeCenterY,
@@ -115,6 +143,7 @@ export function detectFacePoses(
       topHeadY: eyeCenterY + upY * eyeDistance * 0.1,
       cheeksX: nose.x,
       cheeksY: nose.y,
+      expressions,
     };
 
     // Smooth with previous frame if close enough
@@ -133,6 +162,12 @@ export function detectFacePoses(
         topHeadY: lerp(prev.topHeadY, raw.topHeadY),
         cheeksX: lerp(prev.cheeksX, raw.cheeksX),
         cheeksY: lerp(prev.cheeksY, raw.cheeksY),
+        expressions: {
+          jawOpen: lerp(prev.expressions.jawOpen, raw.expressions.jawOpen),
+          smile: lerp(prev.expressions.smile, raw.expressions.smile),
+          eyeBlinkLeft: lerp(prev.expressions.eyeBlinkLeft, raw.expressions.eyeBlinkLeft),
+          eyeBlinkRight: lerp(prev.expressions.eyeBlinkRight, raw.expressions.eyeBlinkRight),
+        },
       };
     }
 
